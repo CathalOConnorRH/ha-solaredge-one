@@ -19,7 +19,7 @@ HA Core. Needs the "Terminal & SSH" (or "Advanced SSH") add-on with your
 public key authorized.
 
 ```bash
-scripts/deploy.sh --logs                        # default host: root@hemma.nikielhard.se
+scripts/deploy.sh --logs                        # default host: root@homeassistant.local
 HA_SSH=root@homeassistant.local scripts/deploy.sh
 ```
 

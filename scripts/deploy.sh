@@ -10,14 +10,14 @@
 #   scripts/deploy.sh --logs            # copy + restart + follow solaredge_one logs
 #
 # Env overrides:
-#   HA_SSH      ssh target            (default: root@hemma.nikielhard.se)
+#   HA_SSH      ssh target            (default: root@homeassistant.local)
 #   HA_SSH_PORT ssh port              (default: 22)
 #   HA_CONFIG   HA config dir on host (default: /config)
 #   HA_URL + HA_TOKEN  restart via REST API instead of the `ha` CLI
 #                      (long-lived token from your HA profile page)
 set -euo pipefail
 
-HA_SSH="${HA_SSH:-root@hemma.nikielhard.se}"
+HA_SSH="${HA_SSH:-root@homeassistant.local}"
 HA_SSH_PORT="${HA_SSH_PORT:-22}"
 HA_CONFIG="${HA_CONFIG:-/config}"
 RESTART=1
