@@ -12,6 +12,26 @@ scripts/bootstrap.sh
 .venv/bin/python -m pytest tests -q
 ```
 
+## `deploy.sh` — test on a real Home Assistant
+
+Copies `custom_components/solaredge_one` to your HA over SSH and restarts
+HA Core. Needs the "Terminal & SSH" (or "Advanced SSH") add-on with your
+public key authorized.
+
+```bash
+scripts/deploy.sh --logs                        # default host: root@homeassistant.local
+HA_SSH=root@homeassistant.local scripts/deploy.sh
+```
+
+For verbose OAuth logs, add to `configuration.yaml` on HA:
+
+```yaml
+logger:
+  default: warning
+  logs:
+    custom_components.solaredge_one: debug
+```
+
 ---
 
 # Phase 0 capture spike

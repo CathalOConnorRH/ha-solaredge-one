@@ -143,11 +143,13 @@ async def test_oauth_automatic_sign_in(
     assert data["token"]["expires_in"] == 3600
     assert result["result"].unique_id == str(SITE_ID)
 
-    # Token request is a JSON body with the client credentials, no redirect_uri.
+    # Token request is a JSON body with the client credentials and the same
+    # redirect_uri that was sent to the authorize endpoint.
     _, _, body, _ = aioclient_mock.mock_calls[0]
     assert body == {
         "grant_type": "authorization_code",
         "code": "abc",
+        "redirect_uri": CALLBACK,
         "client_id": CLIENT_ID,
         "client_secret": CLIENT_SECRET,
     }
@@ -181,6 +183,8 @@ async def test_oauth_uses_registered_redirect_uri(
         )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_REDIRECT_URI] == REGISTERED
+    _, _, body, _ = aioclient_mock.mock_calls[0]
+    assert body["redirect_uri"] == REGISTERED
 
     # The next setup suggests the URI that worked.
     result = await _start_sign_in(hass)
@@ -364,6 +368,32 @@ async def test_oauth_token_exchange_failure_falls_back_to_paste(
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "paste"
     assert result["errors"] == {"base": "oauth_failed"}
+
+
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_oauth_invalid_client_shows_detail(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Bad client credentials get their own error with SolarEdge's reason."""
+    aioclient_mock.post(
+        OAUTH2_TOKEN_URL,
+        status=HTTPStatus.BAD_REQUEST,
+        json={
+            "error": "invalid_client",
+            "error_description": "Invalid client authentication",
+        },
+    )
+    result = await _start_sign_in(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], _sign_in("paste")
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_REDIRECT_URL: f"{CALLBACK}?code=abc"}
+    )
+    assert result["errors"] == {"base": "invalid_client"}
+    assert result["description_placeholders"]["error_detail"] == (
+        "HTTP 400: invalid_client: Invalid client authentication"
+    )
 
 
 @pytest.mark.usefixtures("current_request_with_host")

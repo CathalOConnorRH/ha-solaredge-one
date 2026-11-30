@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 from ipaddress import ip_address
 from typing import Any, cast
 
+from aiohttp import ClientResponseError
 from aiosolaredge_one import (
     OAUTH2_AUTHORIZE_URL,
     OAUTH2_MAX_ACCESS_DURATION,
@@ -37,7 +39,9 @@ class SolarEdgeOneOAuth2Implementation(AuthImplementation):
     - The redirect is correlated through ``external_id`` (``state`` is not
       returned), so the authorize URL carries one and points at our own view.
     - The token endpoint takes a JSON body rather than a form.
-    - The token request takes no ``redirect_uri`` (the registered one is used).
+    - The token request must repeat the exact ``redirect_uri`` sent to the
+      authorize endpoint (SolarEdge's homeowner guide includes it; omitting
+      it makes the code exchange fail after a successful consent).
     """
 
     @property
@@ -75,7 +79,12 @@ class SolarEdgeOneOAuth2Implementation(AuthImplementation):
     async def async_resolve_external_data(self, external_data: Any) -> dict[str, Any]:
         """Exchange the (single-use) authorization code for tokens."""
         return await self._token_request(
-            {"grant_type": "authorization_code", "code": external_data["code"]}
+            {
+                "grant_type": "authorization_code",
+                "code": external_data["code"],
+                "redirect_uri": external_data.get("redirect_uri")
+                or self.redirect_uri,
+            }
         )
 
     async def _token_request(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -85,13 +94,19 @@ class SolarEdgeOneOAuth2Implementation(AuthImplementation):
         session = async_get_clientsession(self.hass)
         async with session.post(self.token_url, json=data) as resp:
             if resp.status >= 400:
+                body = (await resp.text())[:500]
                 LOGGER.warning(
                     "SolarEdge token request (%s) failed with HTTP %s: %s",
                     data.get("grant_type"),
                     resp.status,
-                    (await resp.text())[:200],
+                    body,
                 )
-            resp.raise_for_status()
+                try:
+                    resp.raise_for_status()
+                except ClientResponseError as err:
+                    # Surface SolarEdge's reason (e.g. invalid_client) to the UI.
+                    err.message = _describe_error(body)
+                    raise
             return cast(dict[str, Any], await resp.json(content_type=None))
 
 
@@ -151,3 +166,16 @@ def _is_https_domain(url: str) -> bool:
     except ValueError:
         return True
     return False
+
+
+def _describe_error(body: str) -> str:
+    """Turn SolarEdge's OAuth error body into ``error: description``."""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body.strip() or "no details"
+    if not isinstance(parsed, dict):
+        return body.strip()
+    error = str(parsed.get("error", "")).strip()
+    description = str(parsed.get("error_description", "")).strip()
+    return ": ".join(part for part in (error, description) if part) or body.strip()

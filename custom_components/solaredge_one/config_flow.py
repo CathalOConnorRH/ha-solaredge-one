@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 from aiosolaredge_one import (
     Site,
     SolarEdgeAuthError,
@@ -153,6 +153,7 @@ class SolarEdgeOneConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         self._oauth_data: dict[str, Any] = {}
         self._authorize_url: str | None = None
         self._oauth_error: str | None = None
+        self._oauth_error_detail: str | None = None
         self._redirect_uri: str | None = None
 
     @property
@@ -320,9 +321,11 @@ class SolarEdgeOneConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         redirect URI differs), or after a refused code.
         """
         errors: dict[str, str] = {}
+        detail = self._oauth_error_detail or ""
         if self._oauth_error:
             errors["base"] = self._oauth_error
             self._oauth_error = None
+            self._oauth_error_detail = None
         if user_input is not None:
             parsed = parse_redirect_url(user_input[CONF_REDIRECT_URL])
             if "code" in parsed:
@@ -335,6 +338,7 @@ class SolarEdgeOneConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             errors=errors,
             description_placeholders={
                 "authorize_url": await self._async_authorize_url(),
+                "error_detail": detail,
             },
         )
 
@@ -342,14 +346,29 @@ class SolarEdgeOneConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Exchange the code; on failure fall back to the paste step with an error."""
+        # The token request must carry the same redirect_uri as the consent URL.
+        external_data = dict(self.external_data)
+        if self._redirect_uri:
+            external_data["redirect_uri"] = self._redirect_uri
         try:
             async with asyncio.timeout(OAUTH_TOKEN_TIMEOUT):
                 token = await self.flow_impl.async_resolve_external_data(
-                    self.external_data
+                    external_data
                 )
             token["expires_in"] = int(token["expires_in"])
+        except ClientResponseError as err:
+            LOGGER.warning("SolarEdge token exchange failed: %s", err)
+            detail = f"HTTP {err.status}: {err.message}"
+            self._oauth_error_detail = detail
+            self._oauth_error = (
+                "invalid_client"
+                if "invalid_client" in str(err.message)
+                else "oauth_failed"
+            )
+            return await self.async_step_paste()
         except (ClientError, TimeoutError, KeyError, ValueError) as err:
             LOGGER.warning("SolarEdge token exchange failed: %s", err)
+            self._oauth_error_detail = f"{type(err).__name__}: {err}"
             self._oauth_error = "oauth_failed"
             return await self.async_step_paste()
         token["expires_at"] = time.time() + token["expires_in"]
