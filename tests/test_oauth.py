@@ -143,11 +143,13 @@ async def test_oauth_automatic_sign_in(
     assert data["token"]["expires_in"] == 3600
     assert result["result"].unique_id == str(SITE_ID)
 
-    # Token request is a JSON body with the client credentials, no redirect_uri.
+    # Token request is a JSON body with the client credentials and the same
+    # redirect_uri that was sent to the authorize endpoint.
     _, _, body, _ = aioclient_mock.mock_calls[0]
     assert body == {
         "grant_type": "authorization_code",
         "code": "abc",
+        "redirect_uri": CALLBACK,
         "client_id": CLIENT_ID,
         "client_secret": CLIENT_SECRET,
     }
@@ -181,6 +183,8 @@ async def test_oauth_uses_registered_redirect_uri(
         )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_REDIRECT_URI] == REGISTERED
+    _, _, body, _ = aioclient_mock.mock_calls[0]
+    assert body["redirect_uri"] == REGISTERED
 
     # The next setup suggests the URI that worked.
     result = await _start_sign_in(hass)

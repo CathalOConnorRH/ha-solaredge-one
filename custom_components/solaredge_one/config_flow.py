@@ -342,10 +342,14 @@ class SolarEdgeOneConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Exchange the code; on failure fall back to the paste step with an error."""
+        # The token request must carry the same redirect_uri as the consent URL.
+        external_data = dict(self.external_data)
+        if self._redirect_uri:
+            external_data["redirect_uri"] = self._redirect_uri
         try:
             async with asyncio.timeout(OAUTH_TOKEN_TIMEOUT):
                 token = await self.flow_impl.async_resolve_external_data(
-                    self.external_data
+                    external_data
                 )
             token["expires_in"] = int(token["expires_in"])
         except (ClientError, TimeoutError, KeyError, ValueError) as err:

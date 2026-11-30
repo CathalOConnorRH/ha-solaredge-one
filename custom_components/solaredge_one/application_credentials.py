@@ -37,7 +37,9 @@ class SolarEdgeOneOAuth2Implementation(AuthImplementation):
     - The redirect is correlated through ``external_id`` (``state`` is not
       returned), so the authorize URL carries one and points at our own view.
     - The token endpoint takes a JSON body rather than a form.
-    - The token request takes no ``redirect_uri`` (the registered one is used).
+    - The token request must repeat the exact ``redirect_uri`` sent to the
+      authorize endpoint (SolarEdge's homeowner guide includes it; omitting
+      it makes the code exchange fail after a successful consent).
     """
 
     @property
@@ -75,7 +77,12 @@ class SolarEdgeOneOAuth2Implementation(AuthImplementation):
     async def async_resolve_external_data(self, external_data: Any) -> dict[str, Any]:
         """Exchange the (single-use) authorization code for tokens."""
         return await self._token_request(
-            {"grant_type": "authorization_code", "code": external_data["code"]}
+            {
+                "grant_type": "authorization_code",
+                "code": external_data["code"],
+                "redirect_uri": external_data.get("redirect_uri")
+                or self.redirect_uri,
+            }
         )
 
     async def _token_request(self, data: dict[str, Any]) -> dict[str, Any]:
