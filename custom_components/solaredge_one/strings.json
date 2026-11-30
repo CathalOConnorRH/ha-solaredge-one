@@ -74,11 +74,12 @@
       "invalid_auth": "Invalid authentication. Check your API key.",
       "cannot_connect": "Failed to connect to SolarEdge. Try again.",
       "unknown": "Unexpected error.",
-      "oauth_failed": "SolarEdge refused the authorization code. Sign in again and paste the new redirect address straight away (codes are single-use and expire quickly).",
+      "oauth_failed": "SolarEdge refused the authorization code ({error_detail}). Sign in again and paste the new redirect address straight away (codes are single-use and expire quickly).",
       "invalid_redirect_uri": "Use an HTTPS address on a domain name (not an IP address), or http://localhost.",
       "invalid_redirect_url": "That address doesn't contain an authorization code (`code=`).",
       "site_not_found": "SolarEdge has no site with that ID.",
-      "site_not_authorized": "This sign-in wasn't granted access to that site. Use the site ID you approved."
+      "site_not_authorized": "This sign-in wasn't granted access to that site. Use the site ID you approved.",
+      "invalid_client": "SolarEdge rejected the Client ID / Client Secret ({error_detail}). The sign-in itself worked. Re-copy both values from your Site Access app on the SolarEdge Developer Platform (regenerating the secret invalidates the old one), update them under Settings > Devices & services > Application credentials, then start the setup again."
     },
     "abort": {
       "already_configured": "This site is already configured.",

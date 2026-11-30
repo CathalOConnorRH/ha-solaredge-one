@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 from ipaddress import ip_address
 from typing import Any, cast
 
+from aiohttp import ClientResponseError
 from aiosolaredge_one import (
     OAUTH2_AUTHORIZE_URL,
     OAUTH2_MAX_ACCESS_DURATION,
@@ -92,13 +94,19 @@ class SolarEdgeOneOAuth2Implementation(AuthImplementation):
         session = async_get_clientsession(self.hass)
         async with session.post(self.token_url, json=data) as resp:
             if resp.status >= 400:
+                body = (await resp.text())[:500]
                 LOGGER.warning(
                     "SolarEdge token request (%s) failed with HTTP %s: %s",
                     data.get("grant_type"),
                     resp.status,
-                    (await resp.text())[:200],
+                    body,
                 )
-            resp.raise_for_status()
+                try:
+                    resp.raise_for_status()
+                except ClientResponseError as err:
+                    # Surface SolarEdge's reason (e.g. invalid_client) to the UI.
+                    err.message = _describe_error(body)
+                    raise
             return cast(dict[str, Any], await resp.json(content_type=None))
 
 
@@ -158,3 +166,16 @@ def _is_https_domain(url: str) -> bool:
     except ValueError:
         return True
     return False
+
+
+def _describe_error(body: str) -> str:
+    """Turn SolarEdge's OAuth error body into ``error: description``."""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body.strip() or "no details"
+    if not isinstance(parsed, dict):
+        return body.strip()
+    error = str(parsed.get("error", "")).strip()
+    description = str(parsed.get("error_description", "")).strip()
+    return ": ".join(part for part in (error, description) if part) or body.strip()

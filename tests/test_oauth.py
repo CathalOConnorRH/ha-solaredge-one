@@ -371,6 +371,32 @@ async def test_oauth_token_exchange_failure_falls_back_to_paste(
 
 
 @pytest.mark.usefixtures("current_request_with_host")
+async def test_oauth_invalid_client_shows_detail(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Bad client credentials get their own error with SolarEdge's reason."""
+    aioclient_mock.post(
+        OAUTH2_TOKEN_URL,
+        status=HTTPStatus.BAD_REQUEST,
+        json={
+            "error": "invalid_client",
+            "error_description": "Invalid client authentication",
+        },
+    )
+    result = await _start_sign_in(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], _sign_in("paste")
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_REDIRECT_URL: f"{CALLBACK}?code=abc"}
+    )
+    assert result["errors"] == {"base": "invalid_client"}
+    assert result["description_placeholders"]["error_detail"] == (
+        "HTTP 400: invalid_client: Invalid client authentication"
+    )
+
+
+@pytest.mark.usefixtures("current_request_with_host")
 async def test_oauth_access_declined(
     hass: HomeAssistant, hass_client_no_auth
 ) -> None:
