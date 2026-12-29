@@ -20,18 +20,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from aiosolaredge_one import Device
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import (
-    PERCENTAGE,
-    EntityCategory,
-    UnitOfEnergy,
-    UnitOfPower,
-)
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -158,6 +154,83 @@ SENSORS: tuple[SolarEdgeOneSensorDescription, ...] = (
 )
 
 
+# Per-EV-charger charging telemetry (one power + one energy sensor each). Unlike
+# the site sensors, the value comes from that charger's own snapshot in
+# ``coordinator.data.ev_chargers``, keyed by the charger's serial, so the
+# extractor is supplied per instance rather than baked into a frozen description.
+@dataclass(frozen=True, kw_only=True)
+class SolarEdgeOneEvChargerDescription(SensorEntityDescription):
+    """Metadata for a per-EV-charger sensor (charging power or energy)."""
+
+    key: str
+    translation_key: str
+    device_class: SensorDeviceClass
+    state_class: SensorStateClass
+    native_unit_of_measurement: str
+
+
+def _ev_charger_extractor(
+    field: str,
+) -> Callable[[SolarEdgeOneData, str], float | None]:
+    """Serial-keyed extractor for one field of a charger's telemetry snapshot."""
+
+    def _extract(data: SolarEdgeOneData, serial: str) -> float | None:
+        snapshot = data.ev_chargers.get(serial)
+        return getattr(snapshot, field) if snapshot is not None else None
+
+    return _extract
+
+
+def _ev_charger_sensor(
+    key: str,
+    translation_key: str,
+    *,
+    device_class: SensorDeviceClass,
+    state_class: SensorStateClass,
+    native_unit_of_measurement: str,
+    field: str,
+) -> tuple[
+    SolarEdgeOneEvChargerDescription, Callable[[SolarEdgeOneData, str], float | None]
+]:
+    """Build the description + value extractor for one EV charger sensor."""
+    return (
+        SolarEdgeOneEvChargerDescription(
+            key=key,
+            translation_key=translation_key,
+            device_class=device_class,
+            state_class=state_class,
+            native_unit_of_measurement=native_unit_of_measurement,
+        ),
+        _ev_charger_extractor(field),
+    )
+
+
+EV_CHARGER_SENSORS: tuple[
+    tuple[
+        SolarEdgeOneEvChargerDescription,
+        Callable[[SolarEdgeOneData, str], float | None],
+    ],
+    ...,
+] = (
+    _ev_charger_sensor(
+        key="charging_power",
+        translation_key="charging_power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        field="power",
+    ),
+    _ev_charger_sensor(
+        key="charging_energy",
+        translation_key="charging_energy",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        field="energy",
+    ),
+)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: SolarEdgeOneConfigEntry,
@@ -172,6 +245,7 @@ async def async_setup_entry(
         for description in SENSORS
         if description.always or description.value_fn(data) is not None
     ]
+    # ...existing code...
 
     # Diagnostic: local credit-budget accounting (no extra API call).
     entities.append(
@@ -197,6 +271,20 @@ async def async_setup_entry(
             and device.connected_optimizers is not None
         ):
             entities.append(SolarEdgeOneOptimizerCountSensor(coordinator, device))
+
+    # Per-EV-charger charging telemetry (one power + one energy sensor each).
+    # Only created when the charger reported telemetry this cycle, matching the
+    # conditional creation of the battery sensors above.
+    for device in entry.runtime_data.ev_chargers:
+        serial_number = device.serial_number
+        if serial_number not in data.ev_chargers:
+            continue
+        for description, value_fn in EV_CHARGER_SENSORS:
+            if value_fn(data, serial_number) is None:
+                continue
+            entities.append(
+                SolarEdgeOneEvChargerSensor(coordinator, device, description, value_fn)
+            )
 
     async_add_entities(entities)
 
@@ -255,3 +343,28 @@ class SolarEdgeOneOptimizerCountSensor(SolarEdgeOneDeviceEntity, SensorEntity):
     @property
     def native_value(self) -> int | None:
         return self.device.connected_optimizers
+
+
+class SolarEdgeOneEvChargerSensor(SolarEdgeOneDeviceEntity, SensorEntity):
+    """Charging power or energy of an EV charger.
+
+    One instance per charger per telemetry field (power + energy), created when
+    that charger reported a value in the current cycle.
+    """
+
+    _value_fn: Callable[[SolarEdgeOneData, str], float | None]
+
+    def __init__(
+        self,
+        coordinator: SolarEdgeOneCoordinator,
+        device: Device,
+        description: SolarEdgeOneEvChargerDescription,
+        value_fn: Callable[[SolarEdgeOneData, str], float | None],
+    ) -> None:
+        super().__init__(coordinator, device, key=description.key)
+        self.entity_description = description
+        self._value_fn = value_fn
+
+    @property
+    def native_value(self) -> float | None:
+        return self._value_fn(self.coordinator.data, self.device.serial_number or "")

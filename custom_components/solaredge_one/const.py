@@ -76,4 +76,13 @@ LEDGER_STORAGE_KEY = "ledger"
 # Repair issue raised when projected month-end spend exceeds the budget.
 ISSUE_OVER_BUDGET = "over_budget"
 
+# EV charger device type (from the /devices inventory and telemetry endpoint).
+EV_CHARGER_TYPE = "EV_CHARGER"
+
+# Per-EV-charger power (W) + energy (Wh) telemetry. Fetched every cycle like
+# storage telemetry (minute-to-minute), gated on charger presence so PV-only
+# sites never spend a credit here. Per charger per cycle: one QUARTER_HOUR call
+# (power + energy in the same response).
+EV_CHARGER_TELEMETRY_INTERVAL = timedelta(minutes=1)
+
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]

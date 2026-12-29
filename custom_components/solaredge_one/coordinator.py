@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from aiosolaredge_one import (
     BudgetPlan,
@@ -29,14 +29,15 @@ from aiosolaredge_one import (
     SolarEdgeOneClient,
     SolarEdgeRateLimitError,
     TimeSeries,
+    TimeValue,
     backoff_interval,
     plan_interval,
     project_month_end_usage,
 )
+
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers import sun
+from homeassistant.helpers import issue_registry as ir, sun
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -63,6 +64,21 @@ from .store import save_ledger
 if TYPE_CHECKING:
     # Type-only import to avoid a runtime cycle (__init__ imports this module).
     from . import SolarEdgeOneConfigEntry
+
+
+async def get_ev_charger_telemetry(
+    client: SolarEdgeOneClient, site_id: int, serial_numbers: tuple[str, ...]
+) -> dict[str, Any]:
+    """Get EV charger telemetry with a fallback for older aiosolaredge-one."""
+    serial_list = ",".join(serial_numbers)
+    if hasattr(client, "get_ev_charger_telemetry"):
+        return await client.get_ev_charger_telemetry(site_id, serial_list)
+
+    data = await client._get(  # noqa: SLF001
+        f"/sites/{site_id}/ev-chargers/{serial_list}/telemetry",
+        {"resolution": "QUARTER_HOUR"},
+    )
+    return cast("dict[str, Any]", data) if isinstance(data, dict) else {}
 
 
 @dataclass(slots=True)
@@ -96,6 +112,23 @@ class StorageState:
 
 
 @dataclass(slots=True)
+class EVChargerData:
+    """Per-EV-charger charging telemetry snapshot.
+
+    Both fields are in Wh/W as per the Site EV Charger Telemetry API:
+    ``power`` is the average charging power (W) of the most recent window, and
+    ``energy`` is the sum of raw samples (Wh) up to the start of that window.
+    ``None`` means the charger reported no value for the current interval (idle,
+    offline, or a charger the API dropped from the response).
+    """
+
+    power: float | None = None
+    energy: float | None = None
+    serial_number: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class SolarEdgeOneData:
     """Container for the data fetched each update cycle."""
 
@@ -105,6 +138,7 @@ class SolarEdgeOneData:
     energy: EnergyTotals = field(default_factory=EnergyTotals)
     environmental: EnvironmentalBenefits = field(default_factory=EnvironmentalBenefits)
     storage: StorageState = field(default_factory=StorageState)
+    ev_chargers: dict[str, EVChargerData] = field(default_factory=dict)
 
 
 def _month_bounds(now: datetime) -> tuple[datetime, datetime]:
@@ -119,13 +153,15 @@ def _month_bounds(now: datetime) -> tuple[datetime, datetime]:
 
 def _as_float(value: Any) -> float | None:
     """Coerce a scalar (or a {timestamp,value} point) to float, else ``None``."""
+    if isinstance(value, TimeValue):
+        value = value.value
     if isinstance(value, dict):
         value = value.get("value")
     if isinstance(value, bool) or value is None:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -203,6 +239,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         *,
         install_date: str | None = None,
         has_battery: bool = False,
+        ev_charger_serials: tuple[str, ...] = (),
     ) -> None:
         super().__init__(
             hass,
@@ -217,6 +254,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         self._store = store
         self._backoff_attempt = 0
         self._has_battery = has_battery
+        self._ev_charger_serials = tuple(ev_charger_serials)
         # Slow-moving energy totals: cached between polls, refreshed on a throttle.
         self._energy: EnergyTotals | None = None
         self._energy_fetched_at: datetime | None = None
@@ -238,9 +276,14 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         def _opt(key: str, default: Any) -> Any:
             return entry.options.get(key, entry.data.get(key, default))
 
-        # A battery adds a storage-telemetry call to every cycle; count it so the
-        # pacing projection stays honest for battery sites.
-        credits_per_cycle = CREDITS_PER_CYCLE + (1 if self._has_battery else 0)
+        # A battery adds a storage-telemetry call, and each EV charger adds one
+        # telemetry call, to every cycle; count them so the pacing projection
+        # stays honest for sites with either.
+        credits_per_cycle = (
+            CREDITS_PER_CYCLE
+            + (1 if self._has_battery else 0)
+            + len(self._ev_charger_serials)
+        )
         return BudgetPlan(
             monthly_budget=int(_opt(CONF_MONTHLY_BUDGET, DEFAULT_MONTHLY_BUDGET)),
             calls_per_minute=int(_opt(CONF_CALLS_PER_MINUTE, DEFAULT_CALLS_PER_MINUTE)),
@@ -257,6 +300,67 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         except Exception:  # noqa: BLE001 - sun may be unavailable; treat as day
             return False
 
+    # -- scheduling ---------------------------------------------------------
+    def _apply_backoff(self, retry_after: float | None) -> None:
+        self._backoff_attempt += 1
+        seconds = backoff_interval(
+            self._backoff_attempt,
+            base=BACKOFF_BASE.total_seconds(),
+            cap=BACKOFF_CAP.total_seconds(),
+            retry_after=retry_after,
+        )
+        self.update_interval = timedelta(seconds=seconds)
+        LOGGER.warning(
+            "SolarEdge rate limit hit for site %s; backing off %.0fs (attempt %d)",
+            self.site_id,
+            seconds,
+            self._backoff_attempt,
+        )
+
+    def _reschedule(self) -> None:
+        """Set the next interval from remaining budget + time of day."""
+        plan = self._build_plan()
+        now = datetime.now(UTC)
+        month_start, month_end = _month_bounds(now)
+        seconds_until_reset = (month_end - now).total_seconds()
+        elapsed = (now - month_start).total_seconds()
+        total = (month_end - month_start).total_seconds()
+
+        used = plan.monthly_budget - self.ledger.remaining(now=now)
+        interval = plan_interval(
+            plan,
+            used_this_month=used,
+            seconds_until_reset=seconds_until_reset,
+            is_night=self._is_night(),
+        )
+        self.update_interval = timedelta(seconds=interval)
+
+        self._update_budget_issue(plan, used=used, elapsed=elapsed, total=total)
+
+    def _update_budget_issue(
+        self, plan: BudgetPlan, *, used: int, elapsed: float, total: float
+    ) -> None:
+        """Raise/clear a repair issue based on projected month-end spend."""
+        projected = project_month_end_usage(
+            used_this_month=used, elapsed_seconds=elapsed, total_seconds=total
+        )
+        issue_id = f"{ISSUE_OVER_BUDGET}_{self.config_entry.entry_id}"
+        if projected > plan.monthly_budget:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_OVER_BUDGET,
+                translation_placeholders={
+                    "projected": str(round(projected)),
+                    "budget": str(plan.monthly_budget),
+                },
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
     # -- fetch --------------------------------------------------------------
     async def _async_update_data(self) -> SolarEdgeOneData:
         now = datetime.now(UTC)
@@ -267,6 +371,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             energy = await self._maybe_fetch_energy(now)
             environmental = await self._maybe_fetch_environmental(now)
             storage = await self._fetch_storage()
+            ev_chargers = await self._fetch_ev_chargers(tuple(self._ev_charger_serials))
         except SolarEdgeAuthError as err:
             raise ConfigEntryAuthFailed("Invalid SolarEdge API credentials") from err
         except SolarEdgeRateLimitError as err:
@@ -286,6 +391,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             energy=energy,
             environmental=environmental,
             storage=storage,
+            ev_chargers=ev_chargers,
         )
 
     async def _fetch_alerts(self) -> list[dict[str, Any]]:
@@ -317,7 +423,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
                 # Plan/site does not expose /energy — stop trying, no sensors.
                 self._energy = EnergyTotals()
                 self._energy_fetched_at = now
-            except (SolarEdgeAuthError, SolarEdgeRateLimitError):
+            except SolarEdgeAuthError, SolarEdgeRateLimitError:
                 raise
             except SolarEdgeError as err:
                 LOGGER.debug(
@@ -405,9 +511,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         return None
 
     # -- environmental benefits (CO2 saved / EV miles) ----------------------
-    async def _maybe_fetch_environmental(
-        self, now: datetime
-    ) -> EnvironmentalBenefits:
+    async def _maybe_fetch_environmental(self, now: datetime) -> EnvironmentalBenefits:
         """Refresh environmental benefits on the energy throttle; else reuse cache."""
         due = self._environmental is None or (
             self._environmental_fetched_at is not None
@@ -423,7 +527,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             except SolarEdgeNotFoundError:
                 self._environmental = EnvironmentalBenefits()
                 self._environmental_fetched_at = now
-            except (SolarEdgeAuthError, SolarEdgeRateLimitError):
+            except SolarEdgeAuthError, SolarEdgeRateLimitError:
                 raise
             except SolarEdgeError as err:
                 LOGGER.debug(
@@ -447,7 +551,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             raw = await self.client.get_storage_telemetry(self.site_id)
         except SolarEdgeNotFoundError:
             return StorageState()
-        except (SolarEdgeAuthError, SolarEdgeRateLimitError):
+        except SolarEdgeAuthError, SolarEdgeRateLimitError:
             raise
         except SolarEdgeError as err:
             LOGGER.debug(
@@ -456,63 +560,105 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             return StorageState()
         return parse_storage_state(raw)
 
-    # -- scheduling ---------------------------------------------------------
-    def _apply_backoff(self, retry_after: float | None) -> None:
-        self._backoff_attempt += 1
-        seconds = backoff_interval(
-            self._backoff_attempt,
-            base=BACKOFF_BASE.total_seconds(),
-            cap=BACKOFF_CAP.total_seconds(),
-            retry_after=retry_after,
-        )
-        self.update_interval = timedelta(seconds=seconds)
-        LOGGER.warning(
-            "SolarEdge rate limit hit for site %s; backing off %.0fs (attempt %d)",
-            self.site_id,
-            seconds,
-            self._backoff_attempt,
-        )
+    # -- EV charger telemetry ----------------------------------------------
+    async def _fetch_ev_chargers(
+        self, serials: tuple[str, ...]
+    ) -> dict[str, EVChargerData]:
+        """Fetch charging telemetry for all chargers in one API call per cycle.
 
-    def _reschedule(self) -> None:
-        """Set the next interval from remaining budget + time of day."""
-        plan = self._build_plan()
-        now = datetime.now(UTC)
-        month_start, month_end = _month_bounds(now)
-        seconds_until_reset = (month_end - now).total_seconds()
-        elapsed = (now - month_start).total_seconds()
-        total = (month_end - month_start).total_seconds()
-
-        used = plan.monthly_budget - self.ledger.remaining(now=now)
-        interval = plan_interval(
-            plan,
-            used_this_month=used,
-            seconds_until_reset=seconds_until_reset,
-            is_night=self._is_night(),
-        )
-        self.update_interval = timedelta(seconds=interval)
-
-        self._update_budget_issue(plan, used=used, elapsed=elapsed, total=total)
-
-    def _update_budget_issue(
-        self, plan: BudgetPlan, *, used: int, elapsed: float, total: float
-    ) -> None:
-        """Raise/clear a repair issue based on projected month-end spend."""
-        projected = project_month_end_usage(
-            used_this_month=used, elapsed_seconds=elapsed, total_seconds=total
-        )
-        issue_id = f"{ISSUE_OVER_BUDGET}_{self.config_entry.entry_id}"
-        if projected > plan.monthly_budget:
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                issue_id,
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key=ISSUE_OVER_BUDGET,
-                translation_placeholders={
-                    "projected": str(round(projected)),
-                    "budget": str(plan.monthly_budget),
-                },
+        The EV Charger Telemetry API accepts a comma-separated serial path
+        parameter and may omit non-EV or invalid serial numbers from the response.
+        Gated on charger presence and tolerant of missing or transient data.
+        """
+        if not serials:
+            return {}
+        try:
+            raw = await get_ev_charger_telemetry(self.client, self.site_id, serials)
+        except SolarEdgeNotFoundError:
+            return {}
+        except SolarEdgeAuthError:
+            raise
+        except SolarEdgeRateLimitError:
+            raise
+        except SolarEdgeError as err:
+            LOGGER.debug(
+                "EV charger telemetry fetch failed for site %s: %s",
+                self.site_id,
+                err,
             )
-        else:
-            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return {}
+
+        result: dict[str, EVChargerData] = {}
+        for serial in serials:
+            charger_raw = _ev_charger_payload(raw, serial)
+            if charger_raw:
+                result[serial] = self.parse_ev_charger_state(charger_raw, serial)
+        return result
+
+    @staticmethod
+    def parse_ev_charger_state(raw: dict[str, Any], serial: str) -> EVChargerData:
+        """Best-effort extraction of charging metrics from raw charger telemetry.
+
+        The EV Charger model carries ``chargingPower`` and ``chargingEnergy`` as
+        their own ``metric`` objects, each with ``unit`` and ``values``. We prefer
+        those when present and fall back to a shallow ``{timestamp, value}``
+        search so an unrecognised payload still yields something. Powers in W,
+        energies in Wh.
+        """
+        power_metric = raw.get("chargingPower") or {}
+        energy_metric = raw.get("chargingEnergy") or {}
+        power = _as_float(_latest_series_value(power_metric))
+        energy = _as_float(_latest_series_value(energy_metric))
+        return EVChargerData(
+            power=power,
+            energy=energy,
+            serial_number=serial,
+            raw=raw,
+        )
+
+
+def _ev_charger_payload(raw: dict[str, Any], serial: str) -> dict[str, Any]:
+    """Extract one charger payload from a direct or serial-keyed response."""
+    if "chargingPower" in raw or "chargingEnergy" in raw:
+        return raw
+
+    for key in ("evChargers", "ev_chargers", "chargers"):
+        container = raw.get(key)
+        if isinstance(container, dict):
+            for serial_key, payload in container.items():
+                if serial_key == serial and isinstance(payload, dict):
+                    return payload
+        elif isinstance(container, list):
+            for payload in container:
+                if not isinstance(payload, dict):
+                    continue
+                payload_serial = payload.get("serialNumber") or payload.get("serial")
+                if payload_serial == serial:
+                    return payload
+
+    if serial in raw and isinstance(raw[serial], dict):
+        return raw[serial]
+    return {}
+
+
+def _latest_series_value(metric: dict[str, Any]) -> TimeValue | None:
+    """Latest non-null value from a metric with a ``values`` series.
+
+    Returns the most recent ``{timestamp, value}`` point (or ``None`` when the
+    metric is empty / has no points). Callers coerce to ``float | None``.
+    """
+
+    def _points(metric: dict[str, Any]) -> list[TimeValue]:
+        points: list[TimeValue] = []
+        for value in metric.get("values", []):
+            if not isinstance(value, dict):
+                continue
+            point = TimeValue.from_dict(value)
+            if point.value is not None:
+                points.append(point)
+        return points
+
+    points = _points(metric)
+    if not points:
+        return None
+    return max(points, key=lambda v: v.timestamp)

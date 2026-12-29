@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
+from typing import Any
 
 from aiosolaredge_one import (
     CreditLedger,
@@ -28,6 +30,7 @@ from .const import (
     CONF_SITE_ID,
     DEFAULT_MONTHLY_BUDGET,
     DOMAIN,
+    EV_CHARGER_TYPE,
     LOGGER,
     PLATFORMS,
 )
@@ -44,10 +47,51 @@ class SolarEdgeOneRuntimeData:
     coordinator: SolarEdgeOneCoordinator
     ledger: CreditLedger
     devices: list[Device] = field(default_factory=list)
+    ev_chargers: list[Device] = field(default_factory=list)
     site: Site | None = None
 
 
 type SolarEdgeOneConfigEntry = ConfigEntry[SolarEdgeOneRuntimeData]
+
+
+SITE_DEVICE_TYPES = (
+    "INVERTER",
+    "BATTERY",
+    "METER",
+    "EV_CHARGER",
+    "OPTIMIZER",
+    "GATEWAY",
+    "SENSOR",
+)
+
+
+async def get_site_inventory(client: SolarEdgeOneClient, site_id: int) -> list[Device]:
+    """Fetch all device types needed by the integration."""
+    try:
+        parameters = inspect.signature(client.get_devices).parameters
+    except TypeError, ValueError:
+        parameters = {}
+
+    if "types" in parameters:
+        return await client.get_devices(site_id, types=list(SITE_DEVICE_TYPES))
+
+    get_raw_static = inspect.getattr_static(client, "_get", None)
+    if get_raw_static is not None:
+        get_raw = getattr(client, "_get")
+        raw: Any = await get_raw(
+            f"/sites/{site_id}/devices",
+            {"types": list(SITE_DEVICE_TYPES)},
+        )
+        if isinstance(raw, dict):
+            for key in ("devices", "device", "data", "items"):
+                if isinstance(raw.get(key), list):
+                    raw = raw[key]
+                    break
+        if isinstance(raw, list):
+            return [Device.from_dict(item) for item in raw if isinstance(item, dict)]
+        return []
+
+    return await client.get_devices(site_id)
 
 
 async def async_setup_entry(
@@ -78,10 +122,41 @@ async def async_setup_entry(
         LOGGER.debug("Could not fetch site details for site %s: %s", site_id, err)
 
     devices: list[Device] = []
+    ev_chargers: list[Device] = []
     try:
-        devices = await client.get_devices(site_id)
+        devices = await get_site_inventory(client, site_id)
     except SolarEdgeError as err:
         LOGGER.debug("Could not fetch device inventory for site %s: %s", site_id, err)
+    # EV chargers are a subset of the inventory. The telemetry endpoint needs the
+    # serial number (the key of the ``evChargers`` map), so we capture them
+    # separately here and let the per-charger sensors key off the serial.
+    ev_chargers = [
+        d
+        for d in devices
+        if EV_CHARGER_TYPE in (d.type or "").upper()
+        or EV_CHARGER_TYPE in str(d.raw.get("type", "")).upper()
+    ]
+    LOGGER.debug(
+        "Site %s: fetched %d devices, found %d EV chargers (type=%s)",
+        site_id,
+        len(devices),
+        len(ev_chargers),
+        EV_CHARGER_TYPE,
+    )
+    for d in devices:
+        LOGGER.debug(
+            "  Device: type=%r, name=%r, serial=%r",
+            d.type,
+            d.name,
+            d.serial_number,
+        )
+    for d in ev_chargers:
+        LOGGER.debug(
+            "  EV Charger: type=%r, name=%r, serial=%r",
+            d.type,
+            d.name,
+            d.serial_number,
+        )
 
     coordinator = SolarEdgeOneCoordinator(
         hass,
@@ -92,6 +167,9 @@ async def async_setup_entry(
         store,
         install_date=site.installation_date if site else None,
         has_battery=_has_battery(devices),
+        ev_charger_serials=tuple(
+            d.serial_number for d in ev_chargers if d.serial_number
+        ),
     )
     await coordinator.async_config_entry_first_refresh()
 
@@ -100,9 +178,10 @@ async def async_setup_entry(
         coordinator=coordinator,
         ledger=ledger,
         devices=devices,
+        ev_chargers=ev_chargers,
         site=site,
     )
-    _register_devices(hass, entry, site_id, entry.title, site, devices)
+    _register_devices(hass, entry, site_id, entry.title, site, devices, ev_chargers)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -168,12 +247,14 @@ def _register_devices(
     site_name: str,
     site: Site | None,
     devices: list[Device],
+    ev_chargers: list[Device] | None = None,
 ) -> None:
     """Create the Site device and its child devices (inverters, meters...).
 
     Child devices are registered eagerly so the device tree is correct even
     before per-device entities exist (those arrive in a later phase).
     """
+    ev_chargers = ev_chargers or []
     registry = dr.async_get(hass)
     # Peak (installed) DC capacity, if the site details reported it, shown on the
     # site device as its hardware version (kWp).
@@ -209,3 +290,20 @@ def _register_devices(
         # take ``via_device_id`` on every supported version.
         if child.via_device_id != site_device.id:
             registry.async_update_device(child.id, via_device_id=site_device.id)
+
+    # EV chargers: register each as its own device so its power/energy sensors
+    # live on the charger (not the site). ``async_get_or_create`` with a fresh
+    # serial means no stale device from a previous run survives.
+    for charger in ev_chargers:
+        serial = charger.serial_number
+        if not serial:
+            continue
+        registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, serial)},
+            manufacturer=charger.manufacturer or "SolarEdge",
+            model=charger.part_number or charger.type or "EV Charger",
+            name=charger.name or f"EV Charger {serial}",
+            sw_version=charger.firmware_version or charger.firmware,
+            serial_number=serial,
+        )

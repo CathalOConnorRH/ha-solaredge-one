@@ -19,10 +19,6 @@ from aiosolaredge_one import (
     TimeSeries,
     TimeValue,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import issue_registry as ir
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-
 from custom_components.solaredge_one.const import (
     CONF_API_KEY,
     CONF_PLAN_TYPE,
@@ -33,12 +29,16 @@ from custom_components.solaredge_one.const import (
     MIN_INTERVAL,
     PLAN_SITE_OWNER,
 )
-from custom_components.solaredge_one.coordinator import SolarEdgeOneCoordinator
-from custom_components.solaredge_one.store import (
-    ledger_store,
-    load_ledger,
-    save_ledger,
+from custom_components.solaredge_one.coordinator import (
+    SolarEdgeOneCoordinator,
+    get_ev_charger_telemetry,
 )
+from custom_components.solaredge_one.store import ledger_store, load_ledger, save_ledger
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 
 MONTH_SECONDS = 30 * 24 * 3600.0
 
@@ -98,7 +98,9 @@ def _coordinator(
 async def test_ledger_round_trip_survives_restart(hass: HomeAssistant) -> None:
     """save_ledger + load_ledger preserve usage across a simulated restart."""
     store = ledger_store(hass, "entry123")
-    await save_ledger(store, CreditLedger(monthly_budget=2000, used=57, month="2026-08"))
+    await save_ledger(
+        store, CreditLedger(monthly_budget=2000, used=57, month="2026-08")
+    )
 
     restored = await load_ledger(store, monthly_budget=2000)
     assert restored.used == 57
@@ -134,9 +136,7 @@ async def test_successful_cycle_paces_and_persists(hass: HomeAssistant) -> None:
 def _month_buckets(now: datetime) -> tuple[TimeSeries, float, float]:
     """Build a Jan..current-month MONTH series + its (ytd sum, mtd) totals."""
     values = [
-        TimeValue(
-            timestamp=f"{now.year}-{m:02d}-01T00:00:00Z", value=100000.0 * m
-        )
+        TimeValue(timestamp=f"{now.year}-{m:02d}-01T00:00:00Z", value=100000.0 * m)
         for m in range(1, now.month + 1)
     ]
     series = TimeSeries(
@@ -355,6 +355,64 @@ def test_parse_storage_state_handles_empty() -> None:
     assert state.remaining_energy is None
 
 
+async def test_get_ev_charger_telemetry_fallback() -> None:
+    """Older pinned clients fall back to the integration-level endpoint call."""
+    client = Mock(spec=["_get"])
+    client._get = AsyncMock(  # noqa: SLF001
+        return_value={"chargingPower": {"values": [{"timestamp": "t", "value": 3200}]}}
+    )
+
+    raw = await get_ev_charger_telemetry(client, 3066774, ("CH-1", "CH-2"))
+
+    assert raw["chargingPower"]["values"][0]["value"] == 3200
+    client._get.assert_awaited_once_with(  # noqa: SLF001
+        "/sites/3066774/ev-chargers/CH-1,CH-2/telemetry",
+        {"resolution": "QUARTER_HOUR"},
+    )
+
+
+def test_parse_ev_charger_payload_for_serial() -> None:
+    """A batch response is split into one payload per charger serial."""
+    from custom_components.solaredge_one.coordinator import _ev_charger_payload
+
+    raw = {
+        "evChargers": {
+            "CH-1": {
+                "chargingPower": {
+                    "values": [{"timestamp": "2026-12-29T16:00:00Z", "value": 3200}]
+                }
+            },
+            "CH-2": {
+                "chargingEnergy": {
+                    "values": [{"timestamp": "2026-12-29T16:00:00Z", "value": 48000}]
+                }
+            },
+        }
+    }
+
+    assert (
+        _ev_charger_payload(raw, "CH-1")["chargingPower"]["values"][0]["value"] == 3200
+    )
+    assert (
+        _ev_charger_payload(raw, "CH-2")["chargingEnergy"]["values"][0]["value"]
+        == 48000
+    )
+
+
+async def test_ev_charger_rate_limit_is_propagated(hass: HomeAssistant) -> None:
+    """EV charger 429s use the coordinator backoff path."""
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = Mock(spec=["get_ev_charger_telemetry"])
+    client.get_ev_charger_telemetry = AsyncMock(
+        side_effect=SolarEdgeRateLimitError("rate", retry_after=300)
+    )
+    coord = _coordinator(hass, entry, client, CreditLedger(monthly_budget=2000))
+
+    with pytest.raises(SolarEdgeRateLimitError):
+        await coord._fetch_ev_chargers(("CH-1",))  # noqa: SLF001
+
+
 async def test_rate_limit_backs_off_without_crashing(hass: HomeAssistant) -> None:
     """A 429 marks the update failed and applies exponential backoff."""
     entry = _entry()
@@ -400,9 +458,7 @@ async def test_budget_guard_raises_and_clears_issue(hass: HomeAssistant) -> None
     registry = ir.async_get(hass)
 
     # Spent 1000 in the first day → projects to ~30000, far over budget.
-    coord._update_budget_issue(
-        plan, used=1000, elapsed=24 * 3600, total=MONTH_SECONDS
-    )
+    coord._update_budget_issue(plan, used=1000, elapsed=24 * 3600, total=MONTH_SECONDS)
     assert registry.async_get_issue(DOMAIN, issue_id) is not None
 
     # Spent only 10 with 90% of the month elapsed → projects ~11, under budget.

@@ -117,31 +117,83 @@
   },
   "entity": {
     "sensor": {
-      "production_today": { "name": "Production today" },
-      "lifetime_production": { "name": "Lifetime production" },
-      "production_this_year": { "name": "Production this year" },
-      "production_this_month": { "name": "Production this month" },
-      "current_power": { "name": "Current power" },
-      "production_to_grid": { "name": "Exported to grid today" },
-      "production_self_consumption": { "name": "Self-consumption today" },
-      "production_to_storage": { "name": "Production to storage today" },
-      "consumption_total": { "name": "Consumption today" },
-      "consumption_from_grid": { "name": "Imported from grid today" },
-      "consumption_from_pv": { "name": "Consumption from solar today" },
-      "consumption_from_storage": { "name": "Consumption from storage today" },
-      "co2_saved": { "name": "CO2 emissions saved" },
-      "ev_miles": { "name": "Equivalent EV miles" },
-      "battery_state_of_charge": { "name": "Battery charge" },
-      "battery_charge_power": { "name": "Battery charge power" },
-      "battery_discharge_power": { "name": "Battery discharge power" },
-      "battery_remaining_energy": { "name": "Battery remaining energy" },
-      "credits_used": { "name": "Credits used this month" },
-      "credits_remaining": { "name": "Credits remaining this month" },
-      "connected_optimizers": { "name": "Connected optimizers" }
+      "production_today": {
+        "name": "Production today"
+      },
+      "lifetime_production": {
+        "name": "Lifetime production"
+      },
+      "production_this_year": {
+        "name": "Production this year"
+      },
+      "production_this_month": {
+        "name": "Production this month"
+      },
+      "current_power": {
+        "name": "Current power"
+      },
+      "production_to_grid": {
+        "name": "Exported to grid today"
+      },
+      "production_self_consumption": {
+        "name": "Self-consumption today"
+      },
+      "production_to_storage": {
+        "name": "Production to storage today"
+      },
+      "consumption_total": {
+        "name": "Consumption today"
+      },
+      "consumption_from_grid": {
+        "name": "Imported from grid today"
+      },
+      "consumption_from_pv": {
+        "name": "Consumption from solar today"
+      },
+      "consumption_from_storage": {
+        "name": "Consumption from storage today"
+      },
+      "co2_saved": {
+        "name": "CO2 emissions saved"
+      },
+      "ev_miles": {
+        "name": "Equivalent EV miles"
+      },
+      "battery_state_of_charge": {
+        "name": "Battery charge"
+      },
+      "battery_charge_power": {
+        "name": "Battery charge power"
+      },
+      "battery_discharge_power": {
+        "name": "Battery discharge power"
+      },
+      "battery_remaining_energy": {
+        "name": "Battery remaining energy"
+      },
+      "credits_used": {
+        "name": "Credits used this month"
+      },
+      "credits_remaining": {
+        "name": "Credits remaining this month"
+      },
+      "connected_optimizers": {
+        "name": "Connected optimizers"
+      },
+      "charging_power": {
+        "name": "Charging power"
+      },
+      "charging_energy": {
+        "name": "Charging energy"
+      }
     },
     "binary_sensor": {
-      "alerts": { "name": "Alerts" },
-      "inverter_online": { "name": "Connectivity" }
+      "alerts": {
+        "name": "Alerts"
+      },
+      "inverter_online": {
+        "name": "Connectivity"
+      }
     }
   },
   "selector": {

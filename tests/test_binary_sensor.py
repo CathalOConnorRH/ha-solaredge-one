@@ -127,7 +127,7 @@ async def test_inverter_connectivity_and_optimizers(hass: HomeAssistant) -> None
         active=True,
         connected_optimizers=14,
     )
-    await _setup(hass, devices=[inverter])
+    entry = await _setup(hass, devices=[inverter])
 
     online = hass.states.get("binary_sensor.inverter_1_connectivity")
     assert online is not None
@@ -140,8 +140,10 @@ async def test_inverter_connectivity_and_optimizers(hass: HomeAssistant) -> None
     # The inverter hangs off the site device (linked by via_device_id, since
     # the identifier-based via_device is rejected by newer HA).
     registry = dr.async_get(hass)
-    site = registry.async_get_device(identifiers={(DOMAIN, str(SITE_ID))})
-    child = registry.async_get_device(identifiers={(DOMAIN, "INV-123")})
+    site = registry.async_get_device_by_identifier(
+        (DOMAIN, str(SITE_ID)), entry.entry_id
+    )
+    child = registry.async_get_device_by_identifier((DOMAIN, "INV-123"), entry.entry_id)
     assert site is not None and child is not None
     assert child.via_device_id == site.id
 

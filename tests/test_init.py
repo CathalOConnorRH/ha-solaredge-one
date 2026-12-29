@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiosolaredge_one import (
     ConsumptionOverview,
@@ -49,6 +49,43 @@ def _overview() -> SiteOverview:
 def _power() -> TimeSeries:
     return TimeSeries(
         period_from=None, period_to=None, unit="W", resolution="QUARTER_HOUR", values=[]
+    )
+
+
+async def test_get_site_inventory_requests_ev_charger_types() -> None:
+    """The pinned client fallback requests all inventory types explicitly."""
+    client = Mock(spec=["get_devices", "_get"])
+    client.get_devices = AsyncMock()
+    client._get = AsyncMock(  # noqa: SLF001
+        return_value=[
+            {
+                "type": "EV_CHARGER",
+                "serialNumber": "CH-1",
+                "name": "EV Charger 1",
+            }
+        ]
+    )
+
+    from custom_components.solaredge_one import get_site_inventory
+
+    devices = await get_site_inventory(client, 3066774)
+
+    assert [(device.type, device.serial_number) for device in devices] == [
+        ("EV_CHARGER", "CH-1")
+    ]
+    client._get.assert_awaited_once_with(  # noqa: SLF001
+        "/sites/3066774/devices",
+        {
+            "types": [
+                "INVERTER",
+                "BATTERY",
+                "METER",
+                "EV_CHARGER",
+                "OPTIMIZER",
+                "GATEWAY",
+                "SENSOR",
+            ]
+        },
     )
 
 

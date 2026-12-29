@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from aiosolaredge_one import (
@@ -15,18 +16,19 @@ from aiosolaredge_one import (
     TimeSeries,
     TimeValue,
 )
-from homeassistant.const import STATE_UNKNOWN
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-
 from custom_components.solaredge_one.const import (
     CONF_API_KEY,
     CONF_PLAN_TYPE,
     CONF_SITE_ID,
     DOMAIN,
+    EV_CHARGER_TYPE,
     PLAN_SITE_OWNER,
 )
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from homeassistant.const import STATE_UNKNOWN
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 SITE_ID = 3066774
 
@@ -101,6 +103,7 @@ async def _setup(
     overview: SiteOverview,
     *,
     devices: list[Device] | None = None,
+    ev_charger_telemetry: dict[str, Any] | None = None,
 ) -> MockConfigEntry:
     entry = _make_entry()
     entry.add_to_hass(hass)
@@ -120,9 +123,29 @@ async def _setup(
         )
         client.get_storage_telemetry = AsyncMock(return_value={})
         client.get_sites = AsyncMock(return_value=[])
+        client.get_ev_charger_telemetry = AsyncMock(
+            return_value=ev_charger_telemetry or {}
+        )
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     return entry
+
+
+def _ev_charger(
+    serial: str, name: str, *, power: float | None = None, energy: float | None = None
+) -> Device:
+    """An EV charger device with telemetry values."""
+    return Device(
+        type=EV_CHARGER_TYPE,
+        serial_number=serial,
+        name=name,
+        manufacturer="SolarEdge",
+        part_number="ACS10001-CE",
+        firmware_version="1.0.0",
+    )
+
+
+EV_CHARGER_SERIAL = "CH-1"
 
 
 async def test_core_sensors_created_for_pv_only_site(hass: HomeAssistant) -> None:
@@ -211,11 +234,13 @@ async def test_device_tree_registers_site_and_inverter(hass: HomeAssistant) -> N
     entry = await _setup(hass, _pv_only_overview(), devices=[inverter])
 
     registry = dr.async_get(hass)
-    site = registry.async_get_device(identifiers={(DOMAIN, str(SITE_ID))})
+    site = registry.async_get_device_by_identifier(
+        (DOMAIN, str(SITE_ID)), entry.entry_id
+    )
     assert site is not None
     assert site.manufacturer == "SolarEdge"
 
-    inv = registry.async_get_device(identifiers={(DOMAIN, "INV-123")})
+    inv = registry.async_get_device_by_identifier((DOMAIN, "INV-123"), entry.entry_id)
     assert inv is not None
     assert inv.via_device_id == site.id
     assert inv.model == "SE5000H-RW000BNN4"
@@ -241,7 +266,9 @@ async def test_energy_total_sensors_from_energy_endpoint(hass: HomeAssistant) ->
     )
     month_prefix = now.strftime("%Y-%m")
     if now.month == 1:
-        month_values = [TimeValue(timestamp=f"{month_prefix}-01T00:00:00Z", value=527197.0)]
+        month_values = [
+            TimeValue(timestamp=f"{month_prefix}-01T00:00:00Z", value=527197.0)
+        ]
         ytd_expected, mtd_expected = 527197.0, 527197.0
     else:
         month_values = [
@@ -341,9 +368,7 @@ async def test_battery_sensors_created_when_battery_present(
     """Battery telemetry sensors appear for a site with a battery + telemetry."""
     battery = Device(type="BATTERY", serial_number="BAT-1", name="Battery")
     raw = {
-        "telemetries": [
-            {"timestamp": "2026-08-26T10:15:00Z", "stateOfEnergy": 62.0}
-        ],
+        "telemetries": [{"timestamp": "2026-08-26T10:15:00Z", "stateOfEnergy": 62.0}],
         "dischargePower": 900.0,
         "batteryRemainingEnergy": 5100.0,
     }
@@ -384,3 +409,81 @@ async def test_battery_sensors_created_when_battery_present(
 
     # Charge power wasn't in the payload → that sensor isn't created.
     assert hass.states.get("sensor.my_home_battery_charge_power") is None
+
+
+async def test_ev_charger_sensors_created_with_telemetry(hass: HomeAssistant) -> None:
+    """A site with an EV charger exposes per-charger power + energy sensors."""
+    charger = _ev_charger(EV_CHARGER_SERIAL, "Charger 1", power=3200.0, energy=48000.0)
+    overview = _pv_only_overview()
+    raw = {
+        "evChargers": {
+            EV_CHARGER_SERIAL: {
+                "chargingPower": {"values": [{"timestamp": "t", "value": 3200.0}]},
+                "chargingEnergy": {"values": [{"timestamp": "t", "value": 48000.0}]},
+            }
+        }
+    }
+    entry = await _setup(hass, overview, devices=[charger], ev_charger_telemetry=raw)
+    assert entry.runtime_data.client.get_ev_charger_telemetry.await_count == 1
+
+    power = hass.states.get("sensor.charger_1_charging_power")
+    assert power is not None
+    assert power.state == "3200.0"
+    assert power.attributes["state_class"] == "measurement"
+    assert power.attributes["device_class"] == "power"
+    assert power.attributes["unit_of_measurement"] == "W"
+
+    energy = hass.states.get("sensor.charger_1_charging_energy")
+    assert energy is not None
+    assert energy.state == "48000.0"
+    assert energy.attributes["state_class"] == "total_increasing"
+    assert energy.attributes["device_class"] == "energy"
+    assert energy.attributes["unit_of_measurement"] == "Wh"
+
+    # The charger hangs off the site device.
+    registry = dr.async_get(hass)
+    charger_device = registry.async_get_device_by_identifier(
+        (DOMAIN, EV_CHARGER_SERIAL), entry.entry_id
+    )
+    site_device = registry.async_get_device_by_identifier(
+        (DOMAIN, str(SITE_ID)), entry.entry_id
+    )
+    assert charger_device is not None
+    assert charger_device.via_device_id == site_device.id
+
+
+async def test_ev_charger_sensors_absent_without_telemetry(hass: HomeAssistant) -> None:
+    """No EV charger sensors are created until the charger reports telemetry."""
+    charger = _ev_charger(EV_CHARGER_SERIAL, "Charger 1")
+    entry = await _setup(hass, _pv_only_overview(), devices=[charger])
+    # Default empty payload in _setup → no power/energy values → no sensors.
+    await entry.runtime_data.coordinator.async_refresh()
+
+    assert hass.states.get("sensor.charger_1_charging_power") is None
+    assert hass.states.get("sensor.charger_1_charging_energy") is None
+
+
+async def test_ev_charger_partial_telemetry_creates_only_available_sensors(
+    hass: HomeAssistant,
+) -> None:
+    """A charger with only power (energy not yet reported) exposes just the power sensor."""
+    charger = _ev_charger(EV_CHARGER_SERIAL, "Charger 1", power=1100.0)
+    raw = {
+        "evChargers": {
+            EV_CHARGER_SERIAL: {
+                "chargingPower": {"values": [{"timestamp": "t", "value": 1100.0}]}
+            }
+        }
+    }
+    await _setup(
+        hass,
+        _pv_only_overview(),
+        devices=[charger],
+        ev_charger_telemetry=raw,
+    )
+
+    power = hass.states.get("sensor.charger_1_charging_power")
+    assert power is not None
+    assert power.state == "1100.0"
+
+    assert hass.states.get("sensor.charger_1_charging_energy") is None
