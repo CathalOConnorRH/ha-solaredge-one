@@ -26,7 +26,7 @@ concentrated in Phase 0; later phases run on fixtures.
 - [x] Publish pipeline ready — Trusted Publishing (`.github/workflows/publish.yml`),
       `LICENSE`/`CHANGELOG`/URLs complete, `python -m build` + `twine check` pass,
       wheel installs clean in a fresh venv. See `aiosolaredge-one/RELEASING.md`.
-- [ ] Execute publish: repo pushed to `CathalOConnorRH/solaredge-v2` (private);
+- [ ] Execute publish: repo pushed to `acyr/solaredge-v2` (private);
       still needs PyPI/TestPyPI trusted publishers configured, dry-run to
       TestPyPI, then release `0.2.0` to PyPI (see `aiosolaredge-one/RELEASING.md`).
 - **DoD:** every captured endpoint has a tested method; `mypy --strict` clean. ✅ (core met)

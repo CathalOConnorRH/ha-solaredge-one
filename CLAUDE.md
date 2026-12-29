@@ -22,8 +22,8 @@ holds the HA integration.
 
 | Repo | Path | Contains | Visibility |
 |------|------|----------|------------|
-| **Library** `aiosolaredge-one` | `../solaredge-v2` (`git@github.com:CathalOConnorRH/solaredge-v2.git`) | `src/aiosolaredge_one/` async client, models, budget math | PRIVATE |
-| **Integration** `ha-solaredge-one` (this) | `github.com/CathalOConnorRH/ha-solaredge-one` | `custom_components/solaredge_one/` | PUBLIC |
+| **Library** `aiosolaredge-one` | `../solaredge-v2` (`git@github.com:acyr/solaredge-v2.git`) | `src/aiosolaredge_one/` async client, models, budget math | PRIVATE |
+| **Integration** `ha-solaredge-one` (this) | `github.com/acyr/ha-solaredge-one` | `custom_components/solaredge_one/` | PUBLIC |
 
 `manifest.json` requires a pinned `aiosolaredge-one==X.Y.Z`; CI installs that
 exact version **from PyPI**, same as HA/HACS will at runtime. If you change how

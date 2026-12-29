@@ -18,7 +18,7 @@ integration.
 > (no setting backup reserve, etc.).
 
 The async API client is a **separate package**,
-[`aiosolaredge-one`](https://github.com/CathalOConnorRH/solaredge-v2), published
+[`aiosolaredge-one`](https://github.com/acyr/solaredge-v2), published
 to PyPI and pinned by this integration's `manifest.json`.
 
 ## Installation
@@ -45,10 +45,10 @@ into your config. Pick whichever route suits you.
 
 ### Option B — HACS
 
-[![Open your Home Assistant instance and open this repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=CathalOConnorRH&repository=ha-solaredge-one&category=integration)
+[![Open your Home Assistant instance and open this repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=acyr&repository=ha-solaredge-one&category=integration)
 
 1. Click the button above (or in HACS → ⋮ → **Custom repositories**, add
-   `https://github.com/CathalOConnorRH/ha-solaredge-one` as an *Integration*).
+   `https://github.com/acyr/ha-solaredge-one` as an *Integration*).
 2. Install **SolarEdge ONE** and **restart Home Assistant**.
 3. Add the integration with the *config-flow* button above, or via
    **Settings → Devices & Services → Add Integration → SolarEdge ONE.**
@@ -293,7 +293,7 @@ scripts/bootstrap.sh          # creates ./.venv (see CLAUDE.md for details)
 ```
 
 The async API client lives in its own repo,
-[`aiosolaredge-one`](https://github.com/CathalOConnorRH/solaredge-v2) (installed
+[`aiosolaredge-one`](https://github.com/acyr/solaredge-v2) (installed
 from PyPI, or editable from a sibling `../solaredge-v2` checkout when developing
 both together). CI (`.github/workflows/ci.yml`) runs ruff + mypy + pytest;
 `.github/workflows/validate.yml` runs hassfest + HACS validation. See
