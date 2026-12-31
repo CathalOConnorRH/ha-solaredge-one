@@ -10,12 +10,9 @@ from aiosolaredge_one import (
     ProductionOverview,
     Site,
     SiteOverview,
+    SolarEdgeError,
     TimeSeries,
 )
-from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-
 from custom_components.solaredge_one.const import (
     CONF_API_KEY,
     CONF_PLAN_TYPE,
@@ -23,6 +20,11 @@ from custom_components.solaredge_one.const import (
     DOMAIN,
     PLAN_SITE_OWNER,
 )
+from custom_components.solaredge_one.store import inventory_store, load_inventory
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
 
 
 def _make_entry() -> MockConfigEntry:
@@ -100,7 +102,11 @@ async def test_setup_and_unload(hass: HomeAssistant) -> None:
         client.get_alerts = AsyncMock(return_value=[])
         client.get_devices = AsyncMock(return_value=[])
         client.get_site_details = AsyncMock(
-            return_value=Site(site_id=3066774, name="My Home")
+            return_value=Site(
+                site_id=3066774,
+                name="My Home",
+                raw={"siteId": 3066774, "name": "My Home"},
+            )
         )
         client.get_lifetime_energy = AsyncMock(return_value=_power())
         client.get_energy = AsyncMock(return_value=_power())
@@ -131,7 +137,51 @@ async def test_inventory_lookup_is_cached_across_reload(hass: HomeAssistant) -> 
         client.get_alerts = AsyncMock(return_value=[])
         client.get_devices = AsyncMock(return_value=[])
         client.get_site_details = AsyncMock(
-            return_value=Site(site_id=3066774, name="My Home")
+            return_value=Site(
+                site_id=3066774,
+                name="My Home",
+                raw={"siteId": 3066774, "name": "My Home"},
+            )
+        )
+        client.get_lifetime_energy = AsyncMock(return_value=_power())
+        client.get_energy = AsyncMock(return_value=_power())
+        client.get_environmental_benefits = AsyncMock(
+            return_value=EnvironmentalBenefits()
+        )
+        client.get_sites = AsyncMock(return_value=[])
+
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        inventory = await load_inventory(inventory_store(hass, entry.entry_id))
+        assert inventory is not None
+        assert inventory["site"] is not None
+        assert inventory["devices"] == []
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    client.get_devices.assert_awaited_once()
+    client.get_site_details.assert_awaited_once_with(3066774)
+
+
+async def test_failed_inventory_is_not_cached_across_reload(
+    hass: HomeAssistant,
+) -> None:
+    """A partial inventory result is retried instead of cached forever."""
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+
+    with patch("custom_components.solaredge_one.SolarEdgeOneClient") as mock_cls:
+        client = mock_cls.return_value
+        client.get_site_overview = AsyncMock(return_value=_overview())
+        client.get_power = AsyncMock(return_value=_power())
+        client.get_alerts = AsyncMock(return_value=[])
+        client.get_devices = AsyncMock(side_effect=SolarEdgeError("device failure"))
+        client.get_site_details = AsyncMock(
+            return_value=Site(
+                site_id=3066774,
+                name="My Home",
+                raw={"siteId": 3066774, "name": "My Home"},
+            )
         )
         client.get_lifetime_energy = AsyncMock(return_value=_power())
         client.get_energy = AsyncMock(return_value=_power())
@@ -145,8 +195,8 @@ async def test_inventory_lookup_is_cached_across_reload(hass: HomeAssistant) -> 
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
 
-    client.get_devices.assert_awaited_once()
-    client.get_site_details.assert_awaited_once_with(3066774)
+    assert client.get_devices.await_count == 2
+    assert client.get_site_details.await_count == 2
 
 
 async def test_setup_auth_failure_triggers_reauth(hass: HomeAssistant) -> None:

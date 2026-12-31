@@ -7,7 +7,10 @@ polling overspend). We persist the ledger with HA's ``Store`` keyed per entry.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from aiosolaredge_one import CreditLedger
+
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
@@ -35,11 +38,17 @@ async def load_inventory(
 async def save_inventory(
     store: Store[dict[str, object]],
     *,
-    site: dict[str, object] | None,
+    site: dict[str, object],
     devices: list[dict[str, object]],
 ) -> None:
-    """Persist site details and device inventory."""
-    await store.async_save({"site": site, "devices": devices})
+    """Persist complete site details and device inventory."""
+    await store.async_save(
+        {
+            "site": site,
+            "devices": devices,
+            "fetched_at": datetime.now(UTC).isoformat(),
+        }
+    )
 
 
 async def load_ledger(

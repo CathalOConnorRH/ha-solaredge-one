@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import timedelta
+import logging
 
 from homeassistant.const import Platform
 
@@ -64,6 +64,8 @@ NIGHT_FACTOR = 3.0
 # between polls. Per refresh: one TOTAL call (lifetime) + one MONTH call
 # (year-to-date + month-to-date) + one environmental-benefits call.
 ENERGY_REFRESH_INTERVAL = timedelta(minutes=60)
+ACCOUNT_BALANCE_REFRESH_INTERVAL = timedelta(minutes=60)
+INVENTORY_REFRESH_INTERVAL = timedelta(hours=24)
 
 # 429 backoff: exponential from 1 min, capped at 1 hour.
 BACKOFF_BASE = timedelta(minutes=1)

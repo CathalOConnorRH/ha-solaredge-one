@@ -42,14 +42,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
+    ACCOUNT_BALANCE_REFRESH_INTERVAL,
     BACKOFF_BASE,
     BACKOFF_CAP,
     CONF_CALLS_PER_MINUTE,
-    CONF_MONTHLY_BUDGET,
     CONF_SAFETY_FACTOR,
     CREDITS_PER_CYCLE,
     DEFAULT_CALLS_PER_MINUTE,
-    DEFAULT_MONTHLY_BUDGET,
     DEFAULT_SAFETY_FACTOR,
     DOMAIN,
     ENERGY_REFRESH_INTERVAL,
@@ -328,6 +327,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         self._credit_cycle_start: datetime | None = None
         self._credit_cycle_end: datetime | None = None
         self._credit_remaining: int | None = None
+        self._credit_balance_fetched_at: datetime | None = None
         # Slow-moving energy totals: cached between polls, refreshed on a throttle.
         self._energy: EnergyTotals | None = None
         self._energy_fetched_at: datetime | None = None
@@ -479,6 +479,13 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
 
     async def _sync_credit_balance(self) -> None:
         """Synchronize ledger counters from the account-level free balance API."""
+        now = datetime.now(UTC)
+        if (
+            self._credit_balance_fetched_at is not None
+            and now - self._credit_balance_fetched_at < ACCOUNT_BALANCE_REFRESH_INTERVAL
+        ):
+            return
+        self._credit_balance_fetched_at = now
         try:
             raw = await get_account_credit_balance(self.client)
         except SolarEdgeNotFoundError:
@@ -551,10 +558,13 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         and reauth paths apply); a missing endpoint or transient error just
         leaves the last known values in place.
         """
-        due = self._energy is None or (
-            self._energy_fetched_at is not None
-            and (now - self._energy_fetched_at) >= ENERGY_REFRESH_INTERVAL
-            and not self._is_night()
+        is_night = self._is_night()
+        due = not is_night and (
+            self._energy is None
+            or (
+                self._energy_fetched_at is not None
+                and now - self._energy_fetched_at >= ENERGY_REFRESH_INTERVAL
+            )
         )
         if due:
             try:
@@ -653,10 +663,13 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
     # -- environmental benefits (CO2 saved / EV miles) ----------------------
     async def _maybe_fetch_environmental(self, now: datetime) -> EnvironmentalBenefits:
         """Refresh environmental benefits on the energy throttle; else reuse cache."""
-        due = self._environmental is None or (
-            self._environmental_fetched_at is not None
-            and (now - self._environmental_fetched_at) >= ENERGY_REFRESH_INTERVAL
-            and not self._is_night()
+        is_night = self._is_night()
+        due = not is_night and (
+            self._environmental is None
+            or (
+                self._environmental_fetched_at is not None
+                and now - self._environmental_fetched_at >= ENERGY_REFRESH_INTERVAL
+            )
         )
         if due:
             try:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import inspect
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+import inspect
 from typing import Any
 
 from aiosolaredge_one import (
@@ -13,11 +14,11 @@ from aiosolaredge_one import (
     SolarEdgeError,
     SolarEdgeOneClient,
 )
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import config_entry_oauth2_flow
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import config_entry_oauth2_flow, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
@@ -31,6 +32,7 @@ from .const import (
     DEFAULT_MONTHLY_BUDGET,
     DOMAIN,
     EV_CHARGER_TYPE,
+    INVENTORY_REFRESH_INTERVAL,
     LOGGER,
     PLATFORMS,
 )
@@ -89,7 +91,7 @@ async def get_site_inventory(client: SolarEdgeOneClient, site_id: int) -> list[D
 
     get_raw_static = inspect.getattr_static(client, "_get", None)
     if get_raw_static is not None:
-        get_raw = getattr(client, "_get")
+        get_raw = client._get
         raw: Any = await get_raw(
             f"/sites/{site_id}/devices",
             {"types": list(SITE_DEVICE_TYPES)},
@@ -126,35 +128,62 @@ async def async_setup_entry(
     inventory = await load_inventory(inventory_store(hass, entry.entry_id))
     site: Site | None = None
     devices: list[Device] = []
-
+    inventory_valid = False
     if inventory is not None:
         cached_site = inventory.get("site")
-        if isinstance(cached_site, dict) and "siteId" in cached_site:
-            site = Site.from_dict(cached_site)
         cached_devices = inventory.get("devices")
-        if isinstance(cached_devices, list):
+        fetched_at = inventory.get("fetched_at")
+        fetched_datetime: datetime | None = None
+        if isinstance(fetched_at, str):
+            try:
+                parsed = datetime.fromisoformat(fetched_at)
+                fetched_datetime = (
+                    parsed.replace(tzinfo=UTC)
+                    if parsed.tzinfo is None
+                    else parsed.astimezone(UTC)
+                )
+            except ValueError:
+                pass
+        inventory_complete = (
+            isinstance(cached_site, dict)
+            and "siteId" in cached_site
+            and isinstance(cached_devices, list)
+            and fetched_datetime is not None
+        )
+        inventory_valid = (
+            inventory_complete
+            and fetched_datetime is not None
+            and datetime.now(UTC) - fetched_datetime < INVENTORY_REFRESH_INTERVAL
+        )
+        if inventory_complete:
+            site = Site.from_dict(cached_site)
             devices = [
                 Device.from_dict(device)
                 for device in cached_devices
                 if isinstance(device, dict)
             ]
-    else:
+
+    if not inventory_valid:
+        site_success = False
+        devices_success = False
         try:
             site = await client.get_site_details(site_id)
+            site_success = site is not None
         except SolarEdgeError as err:
             LOGGER.debug("Could not fetch site details for site %s: %s", site_id, err)
 
         try:
             devices = await get_site_inventory(client, site_id)
+            devices_success = True
         except SolarEdgeError as err:
             LOGGER.debug(
                 "Could not fetch device inventory for site %s: %s", site_id, err
             )
 
-        if site is not None or devices:
+        if site_success and devices_success:
             await save_inventory(
                 inventory_store(hass, entry.entry_id),
-                site=site.raw if site is not None else None,
+                site=site.raw,
                 devices=[device.raw for device in devices],
             )
     ev_charger_count = sum(_is_ev_charger(device) for device in devices)

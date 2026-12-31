@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiosolaredge_one import (
     BudgetPlan,
@@ -420,6 +420,50 @@ async def test_account_credit_balance_cycle_dates_control_pacing(
     assert coord._credit_cycle_end is not None  # noqa: SLF001
     assert coord.update_interval >= MIN_INTERVAL
     assert coord.update_interval <= MAX_INTERVAL
+
+
+async def test_account_credit_balance_is_throttled(hass: HomeAssistant) -> None:
+    """The free account balance endpoint is reused within one hour."""
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = Mock(spec=["get_account_credit_balance"])
+    client.get_account_credit_balance = AsyncMock(
+        return_value={"allocated": 20000, "consumed": 100, "remaining": 19900}
+    )
+    coord = _coordinator(hass, entry, client, CreditLedger(monthly_budget=2000))
+
+    await coord._sync_credit_balance()  # noqa: SLF001
+    await coord._sync_credit_balance()  # noqa: SLF001
+
+    client.get_account_credit_balance.assert_awaited_once()
+
+
+async def test_slow_fetches_skip_night_but_ev_charger_fetch_continues(
+    hass: HomeAssistant,
+) -> None:
+    """Night polling keeps EV charger status while skipping slow totals."""
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = Mock()
+    client.get_site_overview = AsyncMock(return_value=_overview())
+    client.get_power = AsyncMock(return_value=_power())
+    client.get_alerts = AsyncMock(return_value=[])
+    client.get_lifetime_energy = AsyncMock(return_value=_empty_ts())
+    client.get_energy = AsyncMock(return_value=_empty_ts())
+    client.get_environmental_benefits = AsyncMock(return_value=EnvironmentalBenefits())
+    client.get_ev_charger_telemetry = AsyncMock(return_value={"evChargers": {}})
+    coord = _coordinator(hass, entry, client, CreditLedger(monthly_budget=2000))
+    coord._ev_charger_serials = ("CH-1",)  # noqa: SLF001
+
+    with patch(
+        "custom_components.solaredge_one.coordinator.sun.is_up", return_value=False
+    ):
+        await coord.async_refresh()
+
+    client.get_lifetime_energy.assert_not_awaited()
+    client.get_energy.assert_not_awaited()
+    client.get_environmental_benefits.assert_not_awaited()
+    client.get_ev_charger_telemetry.assert_awaited_once()
 
 
 async def test_get_ev_charger_telemetry_fallback() -> None:
