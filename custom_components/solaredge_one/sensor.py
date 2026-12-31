@@ -31,7 +31,7 @@ from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfEnergy, UnitOf
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import SolarEdgeOneConfigEntry
+from . import SolarEdgeOneConfigEntry, _is_ev_charger
 from .coordinator import SolarEdgeOneCoordinator, SolarEdgeOneData
 from .entity import SolarEdgeOneDeviceEntity, SolarEdgeOneEntity
 
@@ -273,9 +273,10 @@ async def async_setup_entry(
             entities.append(SolarEdgeOneOptimizerCountSensor(coordinator, device))
 
     # Per-EV-charger charging telemetry (one power + one energy sensor each).
-    # Only created when the charger reported telemetry this cycle, matching the
-    # conditional creation of the battery sensors above.
-    for device in entry.runtime_data.ev_chargers:
+    # EV chargers are inventory devices like all other child devices.
+    for device in entry.runtime_data.devices:
+        if not _is_ev_charger(device):
+            continue
         serial_number = device.serial_number
         if serial_number not in data.ev_chargers:
             continue
