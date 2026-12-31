@@ -36,7 +36,13 @@ from .const import (
 )
 from .coordinator import SolarEdgeOneCoordinator
 from .oauth import token_provider
-from .store import ledger_store, load_ledger
+from .store import (
+    inventory_store,
+    ledger_store,
+    load_inventory,
+    load_ledger,
+    save_inventory,
+)
 
 
 @dataclass(slots=True)
@@ -117,21 +123,40 @@ async def async_setup_entry(
     client = await _async_build_client(hass, entry, ledger)
     site_id = int(entry.data[CONF_SITE_ID])
 
-    # One-off metadata fetched before the coordinator so it can seed the install
-    # date (for the lifetime-energy window) and know whether a battery exists
-    # (to gate storage telemetry). Failures here must not block setup — the
-    # site-level sensors still work without them.
+    inventory = await load_inventory(inventory_store(hass, entry.entry_id))
     site: Site | None = None
-    try:
-        site = await client.get_site_details(site_id)
-    except SolarEdgeError as err:
-        LOGGER.debug("Could not fetch site details for site %s: %s", site_id, err)
-
     devices: list[Device] = []
-    try:
-        devices = await get_site_inventory(client, site_id)
-    except SolarEdgeError as err:
-        LOGGER.debug("Could not fetch device inventory for site %s: %s", site_id, err)
+
+    if inventory is not None:
+        cached_site = inventory.get("site")
+        if isinstance(cached_site, dict) and "siteId" in cached_site:
+            site = Site.from_dict(cached_site)
+        cached_devices = inventory.get("devices")
+        if isinstance(cached_devices, list):
+            devices = [
+                Device.from_dict(device)
+                for device in cached_devices
+                if isinstance(device, dict)
+            ]
+    else:
+        try:
+            site = await client.get_site_details(site_id)
+        except SolarEdgeError as err:
+            LOGGER.debug("Could not fetch site details for site %s: %s", site_id, err)
+
+        try:
+            devices = await get_site_inventory(client, site_id)
+        except SolarEdgeError as err:
+            LOGGER.debug(
+                "Could not fetch device inventory for site %s: %s", site_id, err
+            )
+
+        if site is not None or devices:
+            await save_inventory(
+                inventory_store(hass, entry.entry_id),
+                site=site.raw if site is not None else None,
+                devices=[device.raw for device in devices],
+            )
     ev_charger_count = sum(_is_ev_charger(device) for device in devices)
     LOGGER.debug(
         "Site %s: fetched %d devices, found %d EV chargers (type=%s)",
@@ -157,9 +182,7 @@ async def async_setup_entry(
         install_date=site.installation_date if site else None,
         has_battery=_has_battery(devices),
         ev_charger_serials=tuple(
-            d.serial_number
-            for d in devices
-            if _is_ev_charger(d) and d.serial_number
+            d.serial_number for d in devices if _is_ev_charger(d) and d.serial_number
         ),
     )
     await coordinator.async_config_entry_first_refresh()

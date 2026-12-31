@@ -31,6 +31,7 @@ from custom_components.solaredge_one.const import (
 )
 from custom_components.solaredge_one.coordinator import (
     SolarEdgeOneCoordinator,
+    get_account_credit_balance,
     get_ev_charger_telemetry,
 )
 from custom_components.solaredge_one.store import ledger_store, load_ledger, save_ledger
@@ -353,6 +354,72 @@ def test_parse_storage_state_handles_empty() -> None:
     assert state.charge_power is None
     assert state.discharge_power is None
     assert state.remaining_energy is None
+
+
+async def test_account_credit_balance_uses_free_endpoint() -> None:
+    """The pinned client fallback calls the account balance endpoint directly."""
+    client = Mock(spec=["_get"])
+    client._get = AsyncMock(  # noqa: SLF001
+        return_value={
+            "tier": "BUSINESS_STARTER",
+            "allocated": 20000,
+            "consumed": 13842,
+            "remaining": 6158,
+            "overageEnabled": True,
+            "overage": 0,
+            "hardCap": 30000,
+            "cycleStart": "2026-12-01T00:00:00Z",
+            "cycleEnd": "2027-01-01T00:00:00Z",
+            "lastConsumptionDate": "2026-12-17",
+            "projectedDepletionDate": "2026-12-25",
+        }
+    )
+
+    raw = await get_account_credit_balance(client)
+
+    assert raw["consumed"] == 13842
+    assert raw["cycleStart"] == "2026-12-01T00:00:00Z"
+    assert raw["cycleEnd"] == "2027-01-01T00:00:00Z"
+    client._get.assert_awaited_once_with(  # noqa: SLF001
+        "/account/credit-balance", {}
+    )
+
+
+async def test_account_credit_balance_cycle_dates_control_pacing(
+    hass: HomeAssistant,
+) -> None:
+    """Credit cycle dates and exact remaining balance drive scheduling."""
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = Mock(spec=["get_account_credit_balance"])
+    now = datetime.now(UTC)
+    client.get_account_credit_balance = AsyncMock(
+        return_value={
+            "tier": "BUSINESS_STARTER",
+            "allocated": 20000,
+            "consumed": 13842,
+            "remaining": 6158,
+            "overageEnabled": True,
+            "overage": 0,
+            "hardCap": 30000,
+            "cycleStart": (now - timedelta(days=5)).isoformat(),
+            "cycleEnd": (now + timedelta(days=25)).isoformat(),
+            "lastConsumptionDate": "2026-12-17",
+            "projectedDepletionDate": "2026-12-25",
+        }
+    )
+    coord = _coordinator(hass, entry, client, CreditLedger(monthly_budget=2000))
+
+    await coord._sync_credit_balance()  # noqa: SLF001
+    coord._reschedule()  # noqa: SLF001
+
+    assert coord.ledger.monthly_budget == 20000
+    assert coord.ledger.used == 13842
+    assert coord._credit_remaining == 6158  # noqa: SLF001
+    assert coord._credit_cycle_start is not None  # noqa: SLF001
+    assert coord._credit_cycle_end is not None  # noqa: SLF001
+    assert coord.update_interval >= MIN_INTERVAL
+    assert coord.update_interval <= MAX_INTERVAL
 
 
 async def test_get_ev_charger_telemetry_fallback() -> None:

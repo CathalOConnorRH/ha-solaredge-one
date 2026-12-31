@@ -19,6 +19,29 @@ def ledger_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, object]]
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.{LEDGER_STORAGE_KEY}")
 
 
+def inventory_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, object]]:
+    """Return the Store for one entry's cached site and device inventory."""
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.inventory")
+
+
+async def load_inventory(
+    store: Store[dict[str, object]],
+) -> dict[str, object] | None:
+    """Load cached site details and device inventory."""
+    stored = await store.async_load()
+    return stored if isinstance(stored, dict) else None
+
+
+async def save_inventory(
+    store: Store[dict[str, object]],
+    *,
+    site: dict[str, object] | None,
+    devices: list[dict[str, object]],
+) -> None:
+    """Persist site details and device inventory."""
+    await store.async_save({"site": site, "devices": devices})
+
+
 async def load_ledger(
     store: Store[dict[str, object]], monthly_budget: int
 ) -> CreditLedger:

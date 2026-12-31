@@ -81,6 +81,21 @@ async def get_ev_charger_telemetry(
     return cast("dict[str, Any]", data) if isinstance(data, dict) else {}
 
 
+async def get_account_credit_balance(
+    client: SolarEdgeOneClient,
+) -> dict[str, Any]:
+    """Get account-level credit balance without using the local call ledger."""
+    get_balance = getattr(client, "get_account_credit_balance", None)
+    if callable(get_balance):
+        raw = await get_balance()
+    else:
+        get_raw = getattr(client, "_get", None)
+        if not callable(get_raw):
+            return {}
+        raw = await get_raw("/account/credit-balance", {})
+    return cast("dict[str, Any]", raw) if isinstance(raw, dict) else {}
+
+
 @dataclass(slots=True)
 class EnergyTotals:
     """Slow-moving cumulative energy figures derived from ``/energy``.
@@ -163,6 +178,62 @@ def _as_float(value: Any) -> float | None:
         return float(value)
     except TypeError, ValueError:
         return None
+
+
+def _as_int(value: Any) -> int | None:
+    """Coerce a numeric API value to an integer."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except TypeError, ValueError:
+        return None
+
+
+def _parse_cycle_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 or epoch billing-cycle boundary."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        timestamp = float(value)
+        if timestamp > 10_000_000_000:
+            timestamp /= 1000
+        try:
+            return datetime.fromtimestamp(timestamp, tz=UTC)
+        except OverflowError, OSError, ValueError:
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (
+        parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    )
+
+
+def _find_balance_value(raw: dict[str, Any], key: str) -> Any:
+    """Find an exact balance field in a nested response."""
+    wanted = key.lower()
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if str(key).lower() == wanted:
+                    return value
+            for value in node.values():
+                found = _walk(value)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = _walk(value)
+                if found is not None:
+                    return found
+        return None
+
+    return _walk(raw)
 
 
 def _deep_find_latest(obj: Any, keys: tuple[str, ...]) -> float | None:
@@ -255,6 +326,9 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         self._backoff_attempt = 0
         self._has_battery = has_battery
         self._ev_charger_serials = tuple(ev_charger_serials)
+        self._credit_cycle_start: datetime | None = None
+        self._credit_cycle_end: datetime | None = None
+        self._credit_remaining: int | None = None
         # Slow-moving energy totals: cached between polls, refreshed on a throttle.
         self._energy: EnergyTotals | None = None
         self._energy_fetched_at: datetime | None = None
@@ -285,7 +359,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             + len(self._ev_charger_serials)
         )
         return BudgetPlan(
-            monthly_budget=int(_opt(CONF_MONTHLY_BUDGET, DEFAULT_MONTHLY_BUDGET)),
+            monthly_budget=self.ledger.monthly_budget,
             calls_per_minute=int(_opt(CONF_CALLS_PER_MINUTE, DEFAULT_CALLS_PER_MINUTE)),
             credits_per_cycle=credits_per_cycle,
             safety_factor=float(_opt(CONF_SAFETY_FACTOR, DEFAULT_SAFETY_FACTOR)),
@@ -322,11 +396,20 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         plan = self._build_plan()
         now = datetime.now(UTC)
         month_start, month_end = _month_bounds(now)
-        seconds_until_reset = (month_end - now).total_seconds()
-        elapsed = (now - month_start).total_seconds()
-        total = (month_end - month_start).total_seconds()
+        cycle_start = self._credit_cycle_start or month_start
+        cycle_end = self._credit_cycle_end or month_end
+        if cycle_end <= now:
+            cycle_end = month_end
+        seconds_until_reset = max(0.0, (cycle_end - now).total_seconds())
+        elapsed = max(0.0, (now - cycle_start).total_seconds())
+        total = max(1.0, (cycle_end - cycle_start).total_seconds())
 
-        used = plan.monthly_budget - self.ledger.remaining(now=now)
+        remaining = (
+            self._credit_remaining
+            if self._credit_remaining is not None
+            else self.ledger.remaining(now=now)
+        )
+        used = plan.monthly_budget - remaining
         interval = plan_interval(
             plan,
             used_this_month=used,
@@ -365,6 +448,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
     async def _async_update_data(self) -> SolarEdgeOneData:
         now = datetime.now(UTC)
         try:
+            await self._sync_credit_balance()
             overview = await self.client.get_site_overview(self.site_id)
             power = await self.client.get_power(self.site_id)
             alerts = await self._fetch_alerts()
@@ -393,6 +477,63 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
             storage=storage,
             ev_chargers=ev_chargers,
         )
+
+    async def _sync_credit_balance(self) -> None:
+        """Synchronize ledger counters from the account-level free balance API."""
+        try:
+            raw = await get_account_credit_balance(self.client)
+        except SolarEdgeNotFoundError:
+            return
+        except SolarEdgeAuthError, SolarEdgeRateLimitError:
+            raise
+        except AttributeError, TypeError:
+            return
+        except SolarEdgeError as err:
+            LOGGER.debug(
+                "Could not fetch account credit balance for site %s: %s",
+                self.site_id,
+                err,
+            )
+            return
+
+        if not isinstance(raw, dict):
+            return
+        balance = raw.get("creditBalance")
+        if not isinstance(balance, dict):
+            balance = raw.get("balance")
+        if not isinstance(balance, dict):
+            balance = raw
+
+        allocated = _as_int(_find_balance_value(balance, "allocated"))
+        consumed = _as_int(_find_balance_value(balance, "consumed"))
+        remaining = _as_int(_find_balance_value(balance, "remaining"))
+        cycle_start = _parse_cycle_datetime(
+            _find_balance_value(
+                raw,
+                "cycleStart",
+            )
+        )
+        cycle_end = _parse_cycle_datetime(
+            _find_balance_value(
+                raw,
+                "cycleEnd",
+            )
+        )
+        if allocated is not None:
+            self.ledger.monthly_budget = allocated
+        if consumed is not None:
+            self.ledger.used = consumed
+        elif allocated is not None and remaining is not None:
+            self.ledger.used = max(0, allocated - remaining)
+        if remaining is not None:
+            self._credit_remaining = remaining
+        elif allocated is not None and consumed is not None:
+            self._credit_remaining = max(0, allocated - consumed)
+        if cycle_start is not None:
+            self._credit_cycle_start = cycle_start
+        if cycle_end is not None:
+            self._credit_cycle_end = cycle_end
+        self.ledger.month = datetime.now(UTC).strftime("%Y-%m")
 
     async def _fetch_alerts(self) -> list[dict[str, Any]]:
         """Fetch alerts, tolerating sites/plans that don't expose the endpoint."""
