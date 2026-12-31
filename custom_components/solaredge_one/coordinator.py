@@ -67,15 +67,14 @@ if TYPE_CHECKING:
 
 
 async def get_ev_charger_telemetry(
-    client: SolarEdgeOneClient, site_id: int, serial_numbers: tuple[str, ...]
+    client: SolarEdgeOneClient, site_id: int
 ) -> dict[str, Any]:
     """Get EV charger telemetry with a fallback for older aiosolaredge-one."""
-    serial_list = ",".join(serial_numbers)
     if hasattr(client, "get_ev_charger_telemetry"):
-        return await client.get_ev_charger_telemetry(site_id, serial_list)
+        return await client.get_ev_charger_telemetry(site_id)
 
     data = await client._get(  # noqa: SLF001
-        f"/sites/{site_id}/ev-chargers/{serial_list}/telemetry",
+        f"/sites/{site_id}/ev-chargers/telemetry",
         {"resolution": "QUARTER_HOUR"},
     )
     return cast("dict[str, Any]", data) if isinstance(data, dict) else {}
@@ -356,7 +355,7 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
         credits_per_cycle = (
             CREDITS_PER_CYCLE
             + (1 if self._has_battery else 0)
-            + len(self._ev_charger_serials)
+            + (1 if self._ev_charger_serials else 0)
         )
         return BudgetPlan(
             monthly_budget=self.ledger.monthly_budget,
@@ -705,16 +704,11 @@ class SolarEdgeOneCoordinator(DataUpdateCoordinator[SolarEdgeOneData]):
     async def _fetch_ev_chargers(
         self, serials: tuple[str, ...]
     ) -> dict[str, EVChargerData]:
-        """Fetch charging telemetry for all chargers in one API call per cycle.
-
-        The EV Charger Telemetry API accepts a comma-separated serial path
-        parameter and may omit non-EV or invalid serial numbers from the response.
-        Gated on charger presence and tolerant of missing or transient data.
-        """
+        """Fetch site-wide charging telemetry in one API call per cycle."""
         if not serials:
             return {}
         try:
-            raw = await get_ev_charger_telemetry(self.client, self.site_id, serials)
+            raw = await get_ev_charger_telemetry(self.client, self.site_id)
         except SolarEdgeNotFoundError:
             return {}
         except SolarEdgeAuthError:

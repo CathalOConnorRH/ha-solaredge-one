@@ -429,11 +429,11 @@ async def test_get_ev_charger_telemetry_fallback() -> None:
         return_value={"chargingPower": {"values": [{"timestamp": "t", "value": 3200}]}}
     )
 
-    raw = await get_ev_charger_telemetry(client, 3066774, ("CH-1", "CH-2"))
+    raw = await get_ev_charger_telemetry(client, 3066774)
 
     assert raw["chargingPower"]["values"][0]["value"] == 3200
     client._get.assert_awaited_once_with(  # noqa: SLF001
-        "/sites/3066774/ev-chargers/CH-1,CH-2/telemetry",
+        "/sites/3066774/ev-chargers/telemetry",
         {"resolution": "QUARTER_HOUR"},
     )
 
